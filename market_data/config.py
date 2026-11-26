@@ -56,10 +56,12 @@ UNIVERSE = {
     "min_dollar_vol_60d_usd":  1_000_000.0,
     "min_history_days":        60,
     "top_n":                   1000,
-    # exchange codes
-    "allowed_exchanges": {"NMS", "NYQ", "ASE", "PCX", "NCM", "NGM"},
+    # N = NYSE, A = NYSE American, P = NYSE Arca, Z = Cboe BZX, V = IEX.
+    "allowed_exchanges": {"N", "A", "P", "Z", "V"},
+    "exclude_name_patterns": [
+        "warrant", "preferred", "depositary", "units", "contingent value",
+    ],
 }
-
 
 
 ### wtf is a par que t (data storage)
