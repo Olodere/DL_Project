@@ -17,10 +17,11 @@ SINGLE_FILE_TABLES: dict[str, Path] = {
 }
 
 MULTI_FILE_TABLES: dict[str, Path] = {
-    "prices_raw": config.RAW_PRICES,
-    "news":       config.RAW_NEWS,
-    "panel":      config.PANEL,
-    "targets":    config.TARGETS_DIR,
+    "prices_raw":     config.RAW_PRICES,
+    "noisy_unscored": config.RAW_NEWS_RAW,
+    "cleaned_scored": config.RAW_NEWS_SCORED,
+    "panel":          config.PANEL,
+    "targets":        config.TARGETS_DIR,
 }
 
 ### DuckDB

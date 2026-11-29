@@ -7,7 +7,8 @@ from pathlib import Path
 ROOT            = Path(__file__).resolve().parent.parent
 DATA            = ROOT / "data"
 RAW_PRICES      = DATA / "raw" / "prices"
-RAW_NEWS        = DATA / "raw" / "news"
+RAW_NEWS_RAW    = DATA / "raw" / "news_raw"
+RAW_NEWS_SCORED = DATA / "raw" / "news_scored"
 META            = DATA / "meta"
 PANEL           = DATA / "panel"
 TARGETS_DIR     = DATA / "targets"
@@ -18,7 +19,7 @@ UNIVERSE_PATH    = META / "universe.parquet"
 CONCORDANCE_PATH = META / "concordance.csv"
 NEXT_DAY_PATH    = TARGETS_DIR / "next_day.parquet"
 
-ALL_DIRS = (RAW_PRICES, RAW_NEWS, META, PANEL, TARGETS_DIR)
+ALL_DIRS = (RAW_PRICES, RAW_NEWS_RAW, RAW_NEWS_SCORED, META, PANEL, TARGETS_DIR)
 
 def ensure_dirs() -> None:
     """Create all data directories"""
@@ -70,10 +71,11 @@ PANEL_PARTITION_BY  = "year"
 
 IMMUTABLE_TABLES = frozenset({
     "prices_raw",
-    "news",
+    "noisy_unscored",
+    "cleaned_scored",
     "tickers",
-    "splits",
 })
+
 
 
 SCHEMAS: dict[str, dict[str, str]] = {
@@ -110,19 +112,25 @@ SCHEMAS: dict[str, dict[str, str]] = {
         "as_of":             "datetime64[ns]",
     },
 
-    "news": {
-        "published_at":            "datetime64[ns]", # UTC
-        "ticker":                  "string",
-        "source_type":             "string", #news, social
-        "source":                  "string",
-        "headline":                "string",
-        "raw_text":                "string",
-        "url":                     "string",
-        "article_id":              "string",
-        "sentiment_score":         "float64", # [-1, 1]
-        "sentiment_model_version": "string",
+    "noisy_unscored": {
+        "article_id":   "string", # hash of (url, published_at)
+        "published_at": "datetime64[ns]", # UTC full timestamp
+        "ticker":       "string",
+        "source_type":  "string", # news, social
+        "source":       "string",
+        "headline":     "string",
+        "raw_text":     "string",
+        "url":          "string",
+        "scrape_date":  "datetime64[ns]", # UTC full timestamp
     },
 
+    "cleaned_scored": {
+        "article_id":              "string",
+        "ticker":                  "string",
+        "sentiment_score":         "float64", # [-1, 1]
+        "sentiment_model_version": "string",
+        "score_date":              "datetime64[ns]",  # UTC full timestamp
+    },
     # Final long panel, partitioned by year
     "panel": {
         "date":                   "datetime64[ns]",
@@ -166,13 +174,15 @@ SCHEMAS: dict[str, dict[str, str]] = {
 
 PRIMARY_TARGET = "ret_next_1d_log"
 
-UNIQUE_KEYS: dict[str, list[str]] = {
-    "prices_raw": ["date", "ticker", "as_of"],
-    "news":       ["published_at", "ticker", "article_id"],
-    "tickers":    ["ticker"],
-    "universe":   ["date", "ticker"],
-    "panel":      ["date", "ticker"],
-    "targets":    ["date", "ticker"],
+
+UNIQUE_KEYS = {
+    "prices_raw":     ["date", "ticker", "as_of"],
+    "noisy_unscored": ["article_id", "ticker"],
+    "cleaned_scored": ["article_id", "ticker", "score_date"],
+    "tickers":        ["ticker"],
+    "universe":       ["date", "ticker"],
+    "panel":          ["date", "ticker"],
+    "targets":        ["date", "ticker"],
 }
 
 def write_splits(path: Path = SPLITS_PATH) -> None:

@@ -173,7 +173,7 @@ def _melt_download(raw: pd.DataFrame, tickers: list[str]) -> pd.DataFrame:
     ]]
 
 def pull_prices(
-    tickers: list[str] | None = None,
+    tickers: list[str],
     start: str = config.HISTORY_START,
     end: str = config.HISTORY_END,
     batch_size: int = 100,
