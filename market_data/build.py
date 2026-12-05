@@ -43,7 +43,7 @@ def compute_universe(
         .sort_values(["date", "ticker"])
         .reset_index(drop=True)
     )
-    out["as_of"] = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    out["as_of"] = _session_close_utc_series(out["date"])
 
     io.write_table(out, "universe", path=out_path, force=True)
     return out
