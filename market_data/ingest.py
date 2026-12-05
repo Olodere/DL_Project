@@ -366,3 +366,150 @@ def load_news_for_panel(
 
     result["published_at"] = pd.to_datetime(result["published_at"])
     return result
+
+def load_news_raw(
+    *, path: Path | None = None
+) -> pd.DataFrame:
+    """Load and validate noisy_unscored across all delivery files.
+
+    Cross-file uniqueness on (article_id, ticker) is enforced here,
+    not in io.write_table. write_table only checks within a single
+    file. If this raises, it is an upstream data-quality bug, not a
+    loader bug.
+
+    Empty directory returns an empty frame with the correct dtypes;
+    callers must handle that path explicitly.
+    """
+    files = sorted((path or config.RAW_NEWS_RAW).glob("*.parquet"))
+    if not files:
+        return io.read_table("noisy_unscored")
+
+    frames = [pd.read_parquet(f) for f in files]
+    df = pd.concat(frames, ignore_index=True)
+
+    expected = set(config.SCHEMAS["noisy_unscored"])
+    missing = expected - set(df.columns)
+    if missing:
+        raise ValueError(f"noisy_unscored: missing columns {missing}")
+
+    if df["published_at"].isna().any():
+        n = int(df["published_at"].isna().sum())
+        raise ValueError(f"noisy_unscored: {n} null published_at")
+    bad_src = ~df["source_type"].isin({"news", "social"})
+    if bad_src.any():
+        vals = df.loc[bad_src, "source_type"].unique().tolist()
+        raise ValueError(f"noisy_unscored: invalid source_type {vals}")
+
+    dup = df.duplicated(subset=["article_id", "ticker"], keep=False)
+    if dup.any():
+        raise ValueError(
+            f"noisy_unscored: {int(dup.sum())} cross-file duplicate "
+            f"(article_id, ticker) rows — check adapter idempotence"
+        )
+
+    return df
+
+
+def load_news_scored(
+    *, path: Path | None = None
+) -> pd.DataFrame:
+    """Load and validate cleaned_scored across all scoring-pass files.
+
+    Does NOT dedupe on (article_id, ticker): multiple scoring passes
+    are legal. The latest pass is resolved by load_news_for_panel.
+    """
+    files = sorted((path or config.RAW_NEWS_SCORED).glob("*.parquet"))
+    if not files:
+        return io.read_table("cleaned_scored")
+
+    frames = [pd.read_parquet(f) for f in files]
+    df = pd.concat(frames, ignore_index=True)
+
+    expected = set(config.SCHEMAS["cleaned_scored"])
+    missing = expected - set(df.columns)
+    if missing:
+        raise ValueError(f"cleaned_scored: missing columns {missing}")
+
+    if df["sentiment_score"].isna().any():
+        raise ValueError("cleaned_scored: null sentiment_score")
+    out_of_range = ~df["sentiment_score"].between(-1, 1)
+    if out_of_range.any():
+        n = int(out_of_range.sum())
+        raise ValueError(f"cleaned_scored: {n} scores outside [-1, 1]")
+    if df["score_date"].isna().any():
+        raise ValueError("cleaned_scored: null score_date")
+
+    return df
+
+
+def load_news_for_panel(
+    *, raw_path: Path | None = None, scored_path: Path | None = None
+) -> pd.DataFrame:
+    """Join raw news to its latest scoring pass per (article_id, ticker).
+
+    Returns columns [published_at, ticker, sentiment_score, source_type]
+    with published_at as UTC-naive datetime64[ns].
+
+    Orphans (scored without raw) are counted and warned about but not
+    raised — partner-side scoring of retracted articles is not our
+    failure mode.
+    """
+    raw = load_news_raw(path=raw_path)
+    scored = load_news_scored(path=scored_path)
+    if raw.empty or scored.empty:
+        return pd.DataFrame({
+            "published_at":    pd.Series([], dtype="datetime64[ns]"),
+            "ticker":          pd.Series([], dtype="string"),
+            "sentiment_score": pd.Series([], dtype="float64"),
+            "source_type":     pd.Series([], dtype="string"),
+        })
+
+    con = io.connect()
+    con.register("raw", raw)
+    con.register("scored", scored)
+
+    latest = con.execute("""
+        SELECT article_id, ticker, MAX(score_date) AS last_pass
+        FROM scored
+        GROUP BY article_id, ticker
+    """).fetchdf()
+
+    if latest.duplicated(subset=["article_id", "ticker"]).any():
+        raise ValueError(
+            "load_news_for_panel: duplicate latest pass — "
+            "score_date tie within the same second? "
+            "Check partner timestamp precision."
+        )
+
+    con.register("latest", latest)
+    result = con.execute("""
+        SELECT r.published_at,
+               s.ticker,
+               s.sentiment_score,
+               r.source_type
+        FROM scored s
+        JOIN latest l
+          ON s.article_id = l.article_id
+         AND s.ticker     = l.ticker
+         AND s.score_date = l.last_pass
+        JOIN raw r
+          ON r.article_id = s.article_id
+         AND r.ticker     = s.ticker
+    """).fetchdf()
+
+    orphans = con.execute("""
+        SELECT COUNT(*) FROM scored s
+        LEFT JOIN raw r
+          ON r.article_id = s.article_id
+         AND r.ticker     = s.ticker
+        WHERE r.article_id IS NULL
+    """).fetchone()[0]
+    if orphans:
+        warnings.warn(
+            f"load_news_for_panel: {orphans} scored rows have no raw "
+            f"counterpart and were excluded",
+            stacklevel=2,
+        )
+
+    result["published_at"] = pd.to_datetime(result["published_at"])
+    return result
