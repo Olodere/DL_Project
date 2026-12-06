@@ -376,3 +376,108 @@ def load_news_for_panel(
 
     result["published_at"] = pd.to_datetime(result["published_at"])
     return result
+
+def pull_static_metadata(
+    tickers: list[str] | None = None,
+    *,
+    fast: bool = True,
+    force: bool = False,
+) -> Path:
+    """Build data/meta/tickers.parquet.
+
+    fast=True (default): derive ticker + exchange from NASDAQ Trader
+        FTP files. ~30 seconds. sector/industry/domicile/ipo_date are NA.
+        Sufficient for compute_universe (needs exchange) and build_panel
+        (sector/industry joined but not featurized).
+
+    fast=False: per-ticker yfinance .info pull. ~1-3 hours for 5300
+        tickers. Populates sector, industry, domicile, ipo_date.
+    """
+    if config.TICKERS_PATH.exists() and not force:
+        return config.TICKERS_PATH
+
+    if fast:
+        df = _tickers_from_ftp()
+    else:
+        if tickers is None:
+            tickers = fetch_candidate_tickers()
+        df = _tickers_from_yfinance(tickers)
+
+    df["as_of"] = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    df = df[[
+        "ticker", "sector", "industry", "exchange",
+        "domicile", "ipo_date", "as_of",
+    ]]
+
+    io.write_table(df, "tickers", path=config.TICKERS_PATH, force=force)
+    return config.TICKERS_PATH
+
+
+def _tickers_from_ftp() -> pd.DataFrame:
+    """Build ticker -> exchange from NASDAQ Trader files. No yfinance."""
+    df_nasdaq = _parse_pipe_file(_http_get(NASDAQ_LISTED_URL), "Symbol")
+    df_other  = _parse_pipe_file(_http_get(OTHER_LISTED_URL), "ACT Symbol")
+
+    allowed  = config.UNIVERSE["allowed_exchanges"]
+    patterns = config.UNIVERSE["exclude_name_patterns"]
+
+    nasdaq_mask = (
+        df_nasdaq["Test Issue"].str.upper().eq("N")
+        & df_nasdaq["ETF"].str.upper().eq("N")
+        & _not_excluded_by_name(df_nasdaq, "Security Name", patterns)
+    )
+    other_mask = (
+        df_other["Test Issue"].str.upper().eq("N")
+        & df_other["ETF"].str.upper().eq("N")
+        & df_other["Exchange"].isin(allowed)
+        & _not_excluded_by_name(df_other, "Security Name", patterns)
+    )
+
+    nasdaq = pd.DataFrame({
+        "ticker":   df_nasdaq.loc[nasdaq_mask, "Symbol"],
+        "exchange": "N",
+    })
+    other = pd.DataFrame({
+        "ticker":   df_other.loc[other_mask, "ACT Symbol"],
+        "exchange": df_other.loc[other_mask, "Exchange"],
+    })
+
+    df = pd.concat([nasdaq, other], ignore_index=True)
+    df = df.dropna(subset=["ticker"]).astype({"ticker": "string"})
+    df["ticker"] = (df["ticker"]
+                    .str.replace(".", "-", regex=False)
+                    .str.replace("/", "-", regex=False))
+    df = df[df["ticker"].str.len() > 0].drop_duplicates("ticker")
+
+    for col in ("sector", "industry", "domicile"):
+        df[col] = pd.NA
+    df["ipo_date"] = pd.NaT
+
+    return df.reset_index(drop=True)
+
+
+def _tickers_from_yfinance(tickers: list[str]) -> pd.DataFrame:
+    """Slow path: per-ticker .info pull. Not needed for the demo."""
+    rows = []
+    for i, t in enumerate(tickers, 1):
+        try:
+            info = yf.Ticker(t).info or {}
+        except Exception:
+            info = {}
+        ipo = info.get("firstTradeDateMilliseconds")
+        if ipo:
+            ipo_date = pd.to_datetime(ipo, unit="ms", errors="coerce")
+        else:
+            ipo = info.get("firstTradeDateEpochUtc")
+            ipo_date = pd.to_datetime(ipo, unit="s", errors="coerce") if ipo else pd.NaT
+        rows.append({
+            "ticker":   t,
+            "sector":   info.get("sector"),
+            "industry": info.get("industry"),
+            "exchange": info.get("exchange"),
+            "domicile": info.get("country"),
+            "ipo_date": ipo_date,
+        })
+        if i % 200 == 0:
+            print(f"  metadata: {i}/{len(tickers)}")
+    return pd.DataFrame(rows)
