@@ -212,7 +212,7 @@ def make_batches(
     for d in iter_dates:
         X_list, y_list, m_list, tkr_list = [], [], [], []
         for ticker, arr in per_ticker.items():
-            pos = _position_of(arr["dates_ns"], pd.Timestamp(d).value)
+            pos = _position_of(arr["dates"], d)
             if pos is None or pos < window - 1:
                 continue
             X_list.append(arr["X"][pos - window + 1 : pos + 1])
@@ -321,16 +321,17 @@ def _index_by_ticker(
     out: dict[str, dict] = {}
     for ticker, sub in df.groupby("ticker", sort=False):
         out[str(ticker)] = {
-            "dates_ns": sub["date"].astype("int64").to_numpy(),
-            "X":        sub[feature_cols].to_numpy(dtype=np.float32),
-            "y":        sub[target_col].to_numpy(dtype=np.float32),
-            "mask":     sub[mask_col].to_numpy(dtype=bool),
+            "dates": sub["date"].to_numpy(dtype="datetime64[ns]"),
+            "X":     sub[feature_cols].to_numpy(dtype=np.float32),
+            "y":     sub[target_col].to_numpy(dtype=np.float32),
+            "mask":  sub[mask_col].to_numpy(dtype=bool),
         }
     return out
 
 
-def _position_of(sorted_ns: np.ndarray, target_ns: int) -> int | None:
-    pos = int(np.searchsorted(sorted_ns, target_ns, side="left"))
-    if pos < len(sorted_ns) and sorted_ns[pos] == target_ns:
+def _position_of(sorted_dates: np.ndarray, target) -> int | None:
+    target_np = pd.Timestamp(target).to_datetime64()
+    pos = int(np.searchsorted(sorted_dates, target_np, side="left"))
+    if pos < len(sorted_dates) and sorted_dates[pos] == target_np:
         return pos
     return None
