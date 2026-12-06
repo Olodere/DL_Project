@@ -103,6 +103,48 @@ def load_checkpoint(
     model.to(device)
     return payload.get("extra", {})
 
+def fit_and_evaluate(
+    model: torch.nn.Module,
+    train_loader,
+    val_loader,
+    test_loader,
+    *,
+    epochs: int = 30,
+    lr: float = 1e-3,
+    patience: int = 8,
+    device: str | torch.device = "cpu",
+    checkpoint_path: Path | str | None = None,
+) -> dict:
+    """Load-or-train, then predict val + test.
+
+    Returns metrics + prediction frames so the caller can store the
+    result uniformly in a results dict without assembling metrics.
+    """
+    ckpt = Path(checkpoint_path) if checkpoint_path else None
+    if ckpt is not None and ckpt.exists():
+        load_checkpoint(model, ckpt, device=device)
+        model.to(device)
+        history = None
+    else:
+        history = train_model(
+            model, train_loader, val_loader,
+            epochs=epochs, lr=lr, patience=patience,
+            device=device, checkpoint_path=ckpt,
+        )
+
+    val_pred = evaluate.predict(model, val_loader, device)
+    test_pred = evaluate.predict(model, test_loader, device)
+
+    return {
+        "val_ic":    evaluate.mean_ic(val_pred),
+        "test_ic":   evaluate.mean_ic(test_pred),
+        "val_rmse":  evaluate.rmse(val_pred),
+        "test_rmse": evaluate.rmse(test_pred),
+        "params":    sum(p.numel() for p in model.parameters()),
+        "val_pred":  val_pred,
+        "test_pred": test_pred,
+        "history":   history,
+    }
 
 # ---------------------------------------------------------------------------
 # Internals

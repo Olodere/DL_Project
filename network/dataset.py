@@ -48,6 +48,20 @@ MASK_COL = "exists_next_day"
 # Feature construction
 # ---------------------------------------------------------------------------
 
+def select_top_tickers(
+    panel: pd.DataFrame, n: int | None
+) -> list[str] | None:
+    """Top-n tickers by median 60d dollar volume. None means all."""
+    if n is None:
+        return None
+    return (
+        panel.groupby("ticker")["dollar_vol_60d_median"]
+             .median()
+             .sort_values(ascending=False)
+             .head(n)
+             .index.tolist()
+    )
+
 def build_features(
     panel: pd.DataFrame,
     targets: pd.DataFrame,
