@@ -17,7 +17,6 @@ SPLITS_PATH      = META / "splits.json"
 TICKERS_PATH     = META / "tickers.parquet"
 UNIVERSE_PATH    = META / "universe.parquet"
 CONCORDANCE_PATH = META / "concordance.csv"
-NEXT_DAY_PATH    = TARGETS_DIR / "next_day.parquet"
 
 ALL_DIRS = (RAW_PRICES, RAW_NEWS_RAW, RAW_NEWS_SCORED, META, PANEL, TARGETS_DIR)
 
