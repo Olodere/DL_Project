@@ -161,7 +161,8 @@ def _train_epoch(model, loader, opt, device) -> float:
 
         opt.zero_grad()
         pred = model(x)
-        loss_per = (pred - y) ** 2
+        y_safe = torch.nan_to_num(y, nan=0.0)
+        loss_per = (pred - y_safe) ** 2
         mask_f = m.float()
         n = mask_f.sum()
         if n.item() == 0:
@@ -174,10 +175,9 @@ def _train_epoch(model, loader, opt, device) -> float:
         total_mask += int(n.item())
     return total_loss / max(total_mask, 1)
 
-
 def _eval_epoch(model, loader, device) -> tuple[float, float]:
     pred_df = evaluate.predict(model, loader, device)
-    masked = pred_df[pred_df["mask"]]
+    masked = pred_df[pred_df["mask"]].dropna(subset=["pred", "y"])
     if masked.empty:
         return float("nan"), float("nan")
     val_loss = float(((masked["pred"] - masked["y"]) ** 2).mean())
