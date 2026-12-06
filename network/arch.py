@@ -84,7 +84,6 @@ def build_gru(
 
 def build_hybrid(
     input_dim: int,
-    window: int = 60,
     channels: int = 32,
     hidden: int = 64,
     dropout: float = 0.2,
