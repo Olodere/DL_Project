@@ -258,18 +258,19 @@ def _dense_rank_by_date(df: pd.DataFrame, eligible: pd.Series) -> pd.Series:
 def _attach_panel_price_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.sort_values(["ticker", "date"]).reset_index(drop=True)
     ratio = df["close_adj"] / df.groupby("ticker")["close_adj"].shift(1)
-    df["ret_1d_log"] = np.log(ratio).astype("Float64")
-    df["vol_20d"] = (
-        df.groupby("ticker")["ret_1d_log"]
-          .transform(lambda s: s.rolling(20, min_periods=20).std(ddof=0))
-          .astype("Float64")
-    )
-    dv = df["close_adj"] * df["volume"]
-    df["dollar_vol_60d_median"] = (
-        dv.groupby(df["ticker"])
-          .transform(lambda s: s.rolling(60, min_periods=60).median())
-          .astype("Float64")
-    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        df["ret_1d_log"] = np.log(ratio).astype("Float64")
+        df["vol_20d"] = (
+            df.groupby("ticker")["ret_1d_log"]
+            .transform(lambda s: s.rolling(20, min_periods=20).std(ddof=0))
+            .astype("Float64")
+        )
+        dv = df["close_adj"] * df["volume"]
+        df["dollar_vol_60d_median"] = (
+            dv.groupby(df["ticker"])
+            .transform(lambda s: s.rolling(60, min_periods=60).median())
+            .astype("Float64")
+        )
     return df
 
 
