@@ -1,13 +1,9 @@
 """Training loop for forecaster models.
 
-Design constraints:
-  - Loss is masked MSE: only exists_next_day=True rows contribute.
-  - Early stopping on validation loss; best state restored at exit.
-  - Checkpoint stores the state_dict only; reloading requires the
-    same architecture. Callers own device placement.
-
-Deliberately minimal: no LR schedulers, gradient clipping, or mixed
-precision. For 1250 batches and a small GRU, those are bloat.
+Checkpoints store {state_dict, extra} where extra carries
+(arch_name, arch_kwargs, input_dim, history). This lets
+rebuild_and_load reconstruct the architecture without any
+out-of-band knowledge.
 """
 from __future__ import annotations
 
@@ -15,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from . import evaluate
+from . import arch, evaluate
 
 
 def train_model(
@@ -28,14 +24,8 @@ def train_model(
     patience: int = 10,
     device: str | torch.device = "cpu",
     checkpoint_path: Path | str | None = None,
+    checkpoint_extra: dict | None = None,
 ) -> dict:
-    """Fit model
-    
-    return history dict: 
-        train_loss, val_loss, val_ic, best_epoch, best_val_loss
-
-    Best model state is restored before return
-    """
     device = torch.device(device) if isinstance(device, str) else device
     model.to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
@@ -56,8 +46,10 @@ def train_model(
 
         if val_loss < best_val:
             best_val = val_loss
-            best_state = {k: v.detach().cpu().clone()
-                          for k, v in model.state_dict().items()}
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
             best_epoch = epoch
             epochs_no_improve = 0
         else:
@@ -71,9 +63,68 @@ def train_model(
     history["best_val_loss"] = best_val
 
     if checkpoint_path is not None:
-        save_checkpoint(model, checkpoint_path, extra={"history": history})
+        extra = {"history": history}
+        if checkpoint_extra:
+            extra.update(checkpoint_extra)
+        save_checkpoint(model, checkpoint_path, extra=extra)
 
     return history
+
+
+def fit_and_evaluate(
+    model: torch.nn.Module,
+    train_loader,
+    val_loader,
+    test_loader,
+    *,
+    epochs: int = 30,
+    lr: float = 1e-3,
+    patience: int = 8,
+    device: str | torch.device = "cpu",
+    checkpoint_path: Path | str | None = None,
+    checkpoint_meta: dict | None = None,
+) -> dict:
+    """Load-or-train, then predict val + test.
+
+    If checkpoint_path exists, loads weights (and validates arch_name
+    matches checkpoint_meta["arch_name"]). Otherwise trains and saves
+    with checkpoint_meta embedded.
+    """
+    ckpt = Path(checkpoint_path) if checkpoint_path else None
+
+    if ckpt is not None and ckpt.exists():
+        extra = load_checkpoint(model, ckpt, device=device)
+        expected_arch = (checkpoint_meta or {}).get("arch_name")
+        actual_arch = extra.get("arch_name")
+        if expected_arch and actual_arch and expected_arch != actual_arch:
+            raise ValueError(
+                f"checkpoint {ckpt.name} was saved with arch={actual_arch!r} "
+                f"but MODEL_PLAN specifies arch={expected_arch!r}. "
+                f"Delete the checkpoint or change MODEL_PLAN."
+            )
+        model.to(device)
+        history = None
+    else:
+        history = train_model(
+            model, train_loader, val_loader,
+            epochs=epochs, lr=lr, patience=patience,
+            device=device, checkpoint_path=ckpt,
+            checkpoint_extra=checkpoint_meta,
+        )
+
+    val_pred = evaluate.predict(model, val_loader, device)
+    test_pred = evaluate.predict(model, test_loader, device)
+
+    return {
+        "val_ic":    evaluate.mean_ic(val_pred),
+        "test_ic":   evaluate.mean_ic(test_pred),
+        "val_rmse":  evaluate.rmse(val_pred),
+        "test_rmse": evaluate.rmse(test_pred),
+        "params":    sum(p.numel() for p in model.parameters()),
+        "val_pred":  val_pred,
+        "test_pred": test_pred,
+        "history":   history,
+    }
 
 
 def save_checkpoint(
@@ -96,55 +147,40 @@ def load_checkpoint(
     *,
     device: str | torch.device = "cpu",
 ) -> dict:
-    """Load state dict into model in-place; return the extra payload."""
+    """Load weights in-place; return the extra metadata dict."""
     device = torch.device(device) if isinstance(device, str) else device
     payload = torch.load(path, map_location=device)
     model.load_state_dict(payload["state_dict"])
     model.to(device)
     return payload.get("extra", {})
 
-def fit_and_evaluate(
-    model: torch.nn.Module,
-    train_loader,
-    val_loader,
-    test_loader,
+
+def rebuild_and_load(
+    path: Path | str,
     *,
-    epochs: int = 30,
-    lr: float = 1e-3,
-    patience: int = 8,
     device: str | torch.device = "cpu",
-    checkpoint_path: Path | str | None = None,
-) -> dict:
-    """Load-or-train, then predict val + test.
+) -> tuple[torch.nn.Module, dict]:
+    """Reconstruct an architecture from checkpoint metadata and load weights.
 
-    Returns metrics + prediction frames so the caller can store the
-    result uniformly in a results dict without assembling metrics.
+    Requires the checkpoint to have been saved with `checkpoint_meta`
+    carrying (arch_name, input_dim). Older checkpoints without this
+    metadata raise with a clear message.
     """
-    ckpt = Path(checkpoint_path) if checkpoint_path else None
-    if ckpt is not None and ckpt.exists():
-        load_checkpoint(model, ckpt, device=device)
-        model.to(device)
-        history = None
-    else:
-        history = train_model(
-            model, train_loader, val_loader,
-            epochs=epochs, lr=lr, patience=patience,
-            device=device, checkpoint_path=ckpt,
+    device = torch.device(device) if isinstance(device, str) else device
+    payload = torch.load(path, map_location=device)
+    extra = payload.get("extra", {})
+    arch_name = extra.get("arch_name")
+    input_dim = extra.get("input_dim")
+    if not arch_name or not input_dim:
+        raise ValueError(
+            f"checkpoint lacks arch metadata ({list(extra.keys())}); "
+            f"train with checkpoint_meta= to enable rebuild."
         )
+    model = arch.build(arch_name, input_dim, **extra.get("arch_kwargs", {}))
+    model.to(device)
+    model.load_state_dict(payload["state_dict"])
+    return model, extra
 
-    val_pred = evaluate.predict(model, val_loader, device)
-    test_pred = evaluate.predict(model, test_loader, device)
-
-    return {
-        "val_ic":    evaluate.mean_ic(val_pred),
-        "test_ic":   evaluate.mean_ic(test_pred),
-        "val_rmse":  evaluate.rmse(val_pred),
-        "test_rmse": evaluate.rmse(test_pred),
-        "params":    sum(p.numel() for p in model.parameters()),
-        "val_pred":  val_pred,
-        "test_pred": test_pred,
-        "history":   history,
-    }
 
 # ---------------------------------------------------------------------------
 # Internals
@@ -158,9 +194,10 @@ def _train_epoch(model, loader, opt, device) -> float:
         x = batch["X"].to(device)
         y = batch["y"].to(device)
         m = batch["mask"].to(device)
-
         opt.zero_grad()
         pred = model(x)
+        # y has NaN where mask=False; replace with 0 so loss is finite,
+        # then zero out masked rows via multiply. Fixes the NaN-weights bug.
         y_safe = torch.nan_to_num(y, nan=0.0)
         loss_per = (pred - y_safe) ** 2
         mask_f = m.float()
@@ -170,14 +207,14 @@ def _train_epoch(model, loader, opt, device) -> float:
         loss = (loss_per * mask_f).sum() / n
         loss.backward()
         opt.step()
-
         total_loss += float(loss.item()) * int(n.item())
         total_mask += int(n.item())
     return total_loss / max(total_mask, 1)
 
+
 def _eval_epoch(model, loader, device) -> tuple[float, float]:
     pred_df = evaluate.predict(model, loader, device)
-    masked = pred_df[pred_df["mask"]].dropna(subset=["pred", "y"])
+    masked = pred_df[pred_df["mask"]]
     if masked.empty:
         return float("nan"), float("nan")
     val_loss = float(((masked["pred"] - masked["y"]) ** 2).mean())
