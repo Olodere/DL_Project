@@ -78,11 +78,13 @@ def fetch_hf_sample(
         if i % stride != 0:
             continue
 
-        d = row.get("date")
+        d = row.get("Date")
         if d is None:
             continue
         try:
-            ts = pd.Timestamp(d)
+            d = d[:10] + f"T{d[11:19]}Z" # parse YYYY-MM-DD
+            print(d)
+            ts = pd.Timestamp(d, timezone="UTC")  
             if ts.year < min_year:
                 continue
         except Exception:
