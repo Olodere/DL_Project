@@ -70,7 +70,6 @@ class GRUForecaster(nn.Module):
         out, _ = self.gru(x)
         return self.head(out[:, -1, :]).squeeze(-1)
 
-
 class CNNRNNForecaster(nn.Module):
     def __init__(
         self,
@@ -101,8 +100,6 @@ class CNNRNNForecaster(nn.Module):
         out, _ = self.gru(x)
         return self.head(out[:, -1, :]).squeeze(-1)
     
-# --- Example: adding an LSTM is 15 lines. Uncomment to try. -----------------
-#
 class LSTMForecaster(nn.Module):
     def __init__(self, input_dim, hidden=64, num_layers=2, dropout=0.2):
         super().__init__()
