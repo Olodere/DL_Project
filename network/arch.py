@@ -266,6 +266,86 @@ class KANForecaster(nn.Module):
         x = x.mean(dim=1)                            # temporal mean pool
         return self.head(x).squeeze(-1)
 
+class PatchEmbedding(nn.Module):
+    """Split each feature's time series into patches and project to d_model."""
+    def __init__(self, seq_len, patch_len, d_model, stride=None, dropout=0.1):
+        super().__init__()
+        self.seq_len = seq_len
+        self.patch_len = patch_len
+        self.stride = stride if stride is not None else patch_len // 2
+        self.num_patches = (seq_len - patch_len) // self.stride + 1
+        self.linear = nn.Linear(patch_len, d_model)
+        self.pos = nn.Parameter(torch.randn(1, self.num_patches, d_model) * 0.02)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x: (B, T, D) -> (B, D, num_patches, d_model)
+        B, T, D = x.shape
+        x = x.permute(0, 2, 1).reshape(B * D, T)  # (B*D, T)
+        patches = x.unfold(dimension=-1, size=self.patch_len, step=self.stride)
+        # patches: (B*D, num_patches, patch_len)
+        out = self.linear(patches) + self.pos
+        return self.dropout(out)  # (B*D, num_patches, d_model)
+
+class PatchTSTForecaster(nn.Module):
+    def __init__(self, input_dim, seq_len=60, patch_len=8, d_model=64,
+                 nhead=4, num_layers=2, dropout=0.2, ff_mult=4):
+        super().__init__()
+        self.input_dim = input_dim
+        self.seq_len = seq_len
+        self.patch_embed = PatchEmbedding(seq_len, patch_len, d_model, dropout=dropout)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=nhead,
+            dim_feedforward=d_model * ff_mult,
+            dropout=dropout, activation="gelu", batch_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_layers)
+        self.norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2), nn.ReLU(),
+            nn.Dropout(dropout), nn.Linear(d_model // 2, 1),
+        )
+
+    def forward(self, x):
+        # x: (B, T, D)
+        B, T, D = x.shape
+        tokens = self.patch_embed(x)           # (B*D, num_patches, d_model)
+        tokens = self.encoder(tokens)          # (B*D, num_patches, d_model)
+        tokens = self.norm(tokens.mean(dim=1)) # (B*D, d_model)
+        tokens = tokens.reshape(B, D, -1).mean(dim=1)  # (B, d_model)
+        return self.head(tokens).squeeze(-1)   # (B,)
+
+class iTransformerForecaster(nn.Module):
+    def __init__(self, input_dim, seq_len=60, d_model=64,
+                 nhead=4, num_layers=2, dropout=0.2, ff_mult=4):
+        super().__init__()
+        self.seq_len = seq_len
+        self.input_dim = input_dim
+        # Project each feature's full sequence to d_model
+        self.embed = nn.Linear(seq_len, d_model)
+        self.pos = nn.Parameter(torch.randn(1, input_dim, d_model) * 0.02)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=nhead,
+            dim_feedforward=d_model * ff_mult,
+            dropout=dropout, activation="gelu", batch_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_layers)
+        self.norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2), nn.ReLU(),
+            nn.Dropout(dropout), nn.Linear(d_model // 2, 1),
+        )
+
+    def forward(self, x):
+        # x: (B, T, D)
+        B, T, D = x.shape
+        # Invert: each feature becomes a token of length T
+        x = x.permute(0, 2, 1)                 # (B, D, T)
+        tokens = self.embed(x) + self.pos      # (B, D, d_model)
+        tokens = self.encoder(tokens)          # (B, D, d_model)
+        tokens = self.norm(tokens.mean(dim=1)) # (B, d_model)
+        return self.head(tokens).squeeze(-1)
+
 # ---------------------------------------------------------------------------
 # Registrations
 # ---------------------------------------------------------------------------
@@ -299,3 +379,19 @@ def build_kan(input_dim, hidden=64, num_layers=2, grid_size=5,
               spline_order=3, dropout=0.2):
     return KANForecaster(input_dim, hidden, num_layers,
                          grid_size, spline_order, dropout)
+
+
+@register_arch("patchtst", seq_len=60, patch_len=8, d_model=64,
+               nhead=4, num_layers=2, dropout=0.2)
+def build_patchtst(input_dim, seq_len=60, patch_len=8, d_model=64,
+                   nhead=4, num_layers=2, dropout=0.2):
+    return PatchTSTForecaster(input_dim, seq_len, patch_len, d_model,
+                              nhead, num_layers, dropout)
+
+
+@register_arch("itransformer", seq_len=60, d_model=64, nhead=4,
+               num_layers=2, dropout=0.2)
+def build_itransformer(input_dim, seq_len=60, d_model=64, nhead=4,
+                       num_layers=2, dropout=0.2):
+    return iTransformerForecaster(input_dim, seq_len, d_model,
+                                  nhead, num_layers, dropout)
