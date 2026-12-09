@@ -124,6 +124,7 @@ class MambaBlock(nn.Module):
         super().__init__()
         self.d_inner = int(expand * d_model)
         self.dt_rank = math.ceil(d_model / 16)
+        self.d_state = d_state
 
         self.in_proj = nn.Linear(d_model, self.d_inner * 2, bias=False)
         self.conv1d = nn.Conv1d(
@@ -152,18 +153,15 @@ class MambaBlock(nn.Module):
         x_ssm = F.silu(x_ssm)
 
         # Selective parameters
-        x_dbl = self.x_proj(x_ssm)               # (B, L, dt_rank + 2*d_state)
+        x_dbl = self.x_proj(x_ssm)
         dt, B_sel, C_sel = x_dbl.split(
-            [self.dt_rank, self.d_state if hasattr(self, "d_state") else 16,
-             self.d_state if hasattr(self, "d_state") else 16], dim=-1,
-        )
-        # store d_state once for split
-        d_state = B_sel.shape[-1]
-        dt = F.softplus(self.dt_proj(dt))        # (B, L, d_inner)
-        A = -torch.exp(self.A_log)               # (d_inner, d_state)
+            [self.dt_rank, self.d_state, self.d_state], dim=-1,
+        )                                              # ← no hasattr fallback
+        dt = F.softplus(self.dt_proj(dt))
+        A = -torch.exp(self.A_log)
 
         # Selective scan (simple loop; L=60 is small enough)
-        h = x_ssm.new_zeros(B, self.d_inner, d_state)
+        h = x_ssm.new_zeros(B, self.d_inner, self.d_state)
         ys = []
         for t in range(L):
             dt_t = dt[:, t, :].unsqueeze(-1)     # (B, d_inner, 1)
@@ -204,9 +202,8 @@ class MambaForecaster(nn.Module):
         return self.head(x).squeeze(-1)
 
 class KANLinear(nn.Module):
-    """Minimal KAN layer: each edge is a B-spline + linear base."""
     def __init__(self, in_features, out_features,
-                 grid_size=5, spline_order=3, grid_range=(-1.0, 1.0)):
+                 grid_size=5, spline_order=3, grid_range=(-3.0, 3.0)):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -217,38 +214,36 @@ class KANLinear(nn.Module):
         grid = torch.arange(
             -spline_order, grid_size + spline_order + 1
         ) * h + grid_range[0]
-        self.register_buffer("grid", grid)          # (G + 2k + 1,)
+        self.register_buffer("grid", grid)
 
         self.coeff = nn.Parameter(
             torch.empty(in_features, out_features,
                         grid_size + spline_order)
         )
         nn.init.kaiming_uniform_(self.coeff, a=math.sqrt(5))
+
+        # (out_features, in_features) — matches F.linear convention.
         self.base_weight = nn.Parameter(
-            torch.empty(in_features, out_features)
+            torch.empty(out_features, in_features)
         )
         nn.init.kaiming_uniform_(self.base_weight, a=math.sqrt(5))
 
     def _bspline_basis(self, x):
-        # x: (B, L, in_features) -> basis: (B, L, in_features, G+k)
-        x = x.unsqueeze(-1)                         # (..., 1)
-        grid = self.grid                           # (G+2k+1,)
-        # B-spline recursion (order 0 then up)
+        x = x.unsqueeze(-1)
+        grid = self.grid
         bases = ((x >= grid[:-1]) & (x < grid[1:])).float()
         for k in range(1, self.spline_order + 1):
             left = (x - grid[:-(k+1)]) / (grid[k:-1] - grid[:-(k+1)])
             right = (grid[k+1:] - x) / (grid[k+1:] - grid[1:-k])
             bases = left * bases[..., :-1] + right * bases[..., 1:]
-        return bases                                # (..., G+k)
+        return bases
 
     def forward(self, x):
-        # x: (B, L, in_features)
         basis = self._bspline_basis(x)               # (B, L, I, G+k)
-        # einsum: (B,L,I,G+k) x (I,O,G+k) -> (B,L,O)
         spline = torch.einsum("blig,iog->blo", basis, self.coeff)
-        base = F.linear(x, self.base_weight)         # (B,L,O)
+        base = F.linear(x, self.base_weight)         # (B, L, O)
         return spline + base
-
+    
 class KANForecaster(nn.Module):
     def __init__(self, input_dim, hidden=64, num_layers=2,
                  grid_size=5, spline_order=3, dropout=0.2):
