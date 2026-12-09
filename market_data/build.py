@@ -72,6 +72,7 @@ def build_panel(
     news_raw_path: Path | None = None,
     news_scored_path: Path | None = None,
     out_path: Path | None = None,
+    verbose: bool = False,
 ) -> pd.DataFrame:
     """Build the long daily panel: one row per (date, ticker) in universe.
 
@@ -89,53 +90,83 @@ def build_panel(
 
     as_of is the session close of the row's date (UTC-naive).
     """
+    from tqdm.auto import tqdm
+
+    phases = [
+        "load prices", "price features", "load universe", "merge universe",
+        "attach tickers", "load news", "aggregate sentiment",
+        "attach days-since", "finalize", "write",
+    ]
+    bar = tqdm(phases, desc="panel", unit="phase", disable=not verbose)
+
+    bar.set_description("panel: load prices")
     prices = _dedupe_prices(
         io.read_table("prices_raw", path=prices_path or config.RAW_PRICES)
     )
-    prices = _attach_panel_price_features(prices)
+    bar.update(1)
 
+    bar.set_description("panel: price features")
+    prices = _attach_panel_price_features(prices)
+    bar.update(1)
+
+    bar.set_description("panel: load universe")
     universe = io.read_table(
         "universe", path=universe_path or config.UNIVERSE_PATH
     )
     universe = universe.loc[universe["is_tradeable"], ["date", "ticker"]]
+    bar.update(1)
 
+    bar.set_description("panel: merge universe")
     base = prices.merge(universe, on=["date", "ticker"], how="inner")
     if base.empty:
         raise ValueError("panel base is empty — check universe coverage")
     base = base.sort_values(["ticker", "date"]).reset_index(drop=True)
+    bar.update(1)
 
+    bar.set_description("panel: attach tickers")
     tickers = _load_tickers(tickers_path or config.TICKERS_PATH)
     base = base.merge(
         tickers[["ticker", "sector", "industry"]], on="ticker", how="left"
     )
+    bar.update(1)
 
+    bar.set_description("panel: load news")
     news = ingest.load_news_for_panel(
         raw_path=news_raw_path, scored_path=news_scored_path
     )
+    bar.update(1)
+
+    bar.set_description("panel: aggregate sentiment")
     sentiment = _aggregate_sentiment(news, base)
     base = base.merge(sentiment, on=["date", "ticker"], how="left")
-
     for col in ("sent_count_news", "sent_count_social"):
         base[col] = base[col].fillna(0).astype("int64")
     base["has_news"] = base["sent_count_news"] > 0
     base["has_social"] = base["sent_count_social"] > 0
+    bar.update(1)
 
+    bar.set_description("panel: attach days-since")
     base = _attach_days_since(base)
+    bar.update(1)
 
+    bar.set_description("panel: finalize")
     base["is_tradeable"] = True
     base["as_of"] = _session_close_utc_series(base["date"])
-
     schema_cols = list(config.SCHEMAS["panel"].keys())
     missing = [c for c in schema_cols if c not in base.columns]
     if missing:
         raise ValueError(f"panel: missing columns before write: {missing}")
-
     out = (
         base[schema_cols]
         .sort_values(["date", "ticker"])
         .reset_index(drop=True)
     )
+    bar.update(1)
+
+    bar.set_description("panel: write")
     io.write_table(out, "panel", partition_by="year", path=out_path)
+    bar.update(1)
+    bar.close()
     return out
 
 
@@ -148,6 +179,7 @@ def build_targets(
     panel_path: Path | None = None,
     prices_path: Path | None = None,
     out_path: Path | None = None,
+    verbose: bool = False,
 ) -> pd.DataFrame:
     """Build next-day return targets keyed by (date, ticker).
 
@@ -160,24 +192,41 @@ def build_targets(
 
     as_of is the session close of the row's date (UTC-naive).
     """
+    from tqdm.auto import tqdm
+
+    phases = [
+        "load panel", "load prices", "build calendar",
+        "merge next close", "returns", "cross-sectional", "write",
+    ]
+    bar = tqdm(phases, desc="targets", unit="phase", disable=not verbose)
+
+    bar.set_description("targets: load panel")
     panel = io.read_table("panel", path=panel_path or config.PANEL)
+    bar.update(1)
+
+    bar.set_description("targets: load prices")
     prices = _dedupe_prices(
         io.read_table("prices_raw", path=prices_path or config.RAW_PRICES)
     )
+    bar.update(1)
 
+    bar.set_description("targets: build calendar")
     calendar = pd.Index(sorted(prices["date"].unique()))
     next_of = pd.Series(calendar[1:].values, index=calendar[:-1])
+    bar.update(1)
 
+    bar.set_description("targets: merge next close")
     next_close = (
         prices[["date", "ticker", "close_adj"]]
         .rename(columns={"date": "next_date", "close_adj": "next_close_adj"})
     )
-
     out = panel[["date", "ticker", "close_adj"]].copy()
     out["next_date"] = out["date"].map(next_of)
     out = out.merge(next_close, on=["next_date", "ticker"], how="left")
     out["exists_next_day"] = out["next_close_adj"].notna()
+    bar.update(1)
 
+    bar.set_description("targets: returns")
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = out["next_close_adj"] / out["close_adj"]
         out["ret_next_1d_simple"] = (
@@ -186,7 +235,9 @@ def build_targets(
         out["ret_next_1d_log"] = (
             np.log(ratio).where(out["exists_next_day"]).astype("Float64")
         )
+    bar.update(1)
 
+    bar.set_description("targets: cross-sectional")
     out["ret_next_1d_rank"] = (
         out.groupby("date")["ret_next_1d_log"].rank(pct=True).astype("Float64")
     )
@@ -194,15 +245,18 @@ def build_targets(
         out["ret_next_1d_log"]
         - out.groupby("date")["ret_next_1d_log"].transform("mean")
     ).astype("Float64")
-
     out["as_of"] = _session_close_utc_series(out["date"])
-
     out = (
         out[list(config.SCHEMAS["targets"].keys())]
         .sort_values(["date", "ticker"])
         .reset_index(drop=True)
     )
+    bar.update(1)
+
+    bar.set_description("targets: write")
     io.write_table(out, "targets", partition_by="year", path=out_path)
+    bar.update(1)
+    bar.close()
     return out
 
 

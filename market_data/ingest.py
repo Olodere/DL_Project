@@ -174,6 +174,7 @@ def pull_prices(
     batch_size: int = 100,
     *,
     force: bool = False,
+    verbose: bool = True,
 ) -> Path:
     """Download adjusted daily OHLCV and write one prices_raw file.
 
@@ -182,6 +183,8 @@ def pull_prices(
 
     Returns the path of the written parquet.
     """
+    from tqdm.auto import tqdm
+
     config.ensure_dirs()
 
     if tickers is None:
@@ -195,28 +198,30 @@ def pull_prices(
     out_path = config.RAW_PRICES / f"{pull_date}.parquet"
 
     batches = [tickers[i : i + batch_size] for i in range(0, len(tickers), batch_size)]
-    n_batches = len(batches)
-    print(f"pull_prices: {len(tickers):,} tickers, {n_batches} batch(es)")
-
     frames: list[pd.DataFrame] = []
     failed = 0
-    t_start = time.time()
-    for i, batch in enumerate(batches, 1):
+
+    bar = tqdm(
+        batches, desc="pull_prices", unit="batch",
+        disable=not verbose, leave=True,
+    )
+    for i, batch in enumerate(bar, 1):
         try:
             df = _download_batch(batch, start, end)
         except Exception as e:
             failed += 1
-            print(f"  [{i}/{n_batches}] batch failed: {e!r}")
+            if verbose:
+                bar.write(f"  [{i}] batch failed: {e!r}")
             continue
         if not df.empty:
             frames.append(df)
-        if i % 10 == 0 or i == n_batches:
+        if verbose:
             n_rows = sum(len(f) for f in frames)
-            elapsed = time.time() - t_start
-            print(f"  [{i}/{n_batches}] {n_rows:,} rows, {elapsed:.0f}s")
+            bar.set_postfix(rows=f"{n_rows:,}", fail=failed)
+    bar.close()
 
     if failed:
-        print(f"pull_prices: {failed}/{n_batches} batches failed (skipped)")
+        print(f"pull_prices: {failed}/{len(batches)} batches failed (skipped)")
 
     if not frames:
         print("pull_prices: no data collected; file not written")
@@ -224,7 +229,6 @@ def pull_prices(
 
     combined = pd.concat(frames, ignore_index=True)
     combined["as_of"] = as_of
-
     io.write_table(combined, "prices_raw", path=out_path, force=force)
     print(f"pull_prices: wrote {len(combined):,} rows to {out_path}")
     return out_path

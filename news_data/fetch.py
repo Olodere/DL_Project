@@ -38,6 +38,7 @@ def fetch_hf_sample(
     min_year: int = 2016,
     max_iters: int = 3_000_000,
     stride: int = 10,
+    verbose: bool = True,
 ) -> Path:
     """Stream a strided sample of the HF corpus and save it as one parquet.
 
@@ -51,6 +52,7 @@ def fetch_hf_sample(
     at current corpus density; 10M reaches ~2022+. The stride controls
     the sample density within that window, not the window itself.
     """
+    from tqdm.auto import tqdm
     try:
         from datasets import load_dataset
     except ImportError:
@@ -71,8 +73,14 @@ def fetch_hf_sample(
     kept = 0
     last_date = None
 
+    bar = tqdm(
+        total=max_iters, desc="hf fetch", unit="rows",
+        unit_scale=True, disable=not verbose, leave=True,
+    )
     for i, row in enumerate(ds):
         iters += 1
+        if verbose:
+            bar.update(1)
         if iters > max_iters:
             break
         if i % stride != 0:
@@ -92,17 +100,22 @@ def fetch_hf_sample(
         kept += 1
         last_date = d
 
+        if verbose and kept % 1000 == 0:
+            bar.set_postfix(
+                kept=f"{kept:,}",
+                date=str(last_date)[:10] if last_date else "?",
+            )
+
         if kept >= target_rows:
             break
 
-        if kept % 10_000 == 0:
-            print(f"  fetch: {kept:,} kept / {iters:,} iters (through {last_date})")
+    bar.close()
 
     if len(rows) < 100:
         raise RuntimeError(
             f"fetch: only {len(rows)} rows in {min_year}+ after {iters} iterations. "
-            f"Dataset may be chronologically ordered with sparse early content. "
-            f"Increase max_iters, or download specific shards with hf_hub_download."
+            f"Dataset may be chronologically ordered. Increase max_iters, or "
+            f"download specific shards with hf_hub_download."
         )
 
     df = pd.DataFrame(rows)

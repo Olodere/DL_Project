@@ -198,6 +198,7 @@ def make_batches(
     target_col: str = TARGET_COL,
     mask_col: str = MASK_COL,
     date_range: tuple[str, str] | None = None,
+    verbose: bool = False,
 ) -> list[dict]:
     """Group features into per-date windowed batches (numpy)
 
@@ -222,7 +223,12 @@ def make_batches(
     else:
         iter_dates = sorted(features["date"].unique())
 
+    from tqdm.auto import tqdm
     batches: list[dict] = []
+    iter_dates = tqdm(
+        iter_dates, desc="  batching", unit="date",
+        leave=False, disable=not verbose, mininterval=0.5,
+    )
     for d in iter_dates:
         X_list, y_list, m_list, tkr_list = [], [], [], []
         for ticker, arr in per_ticker.items():
@@ -242,6 +248,8 @@ def make_batches(
             "mask":    np.array(m_list, dtype=bool),
             "tickers": np.array(tkr_list, dtype=object),
         })
+        if verbose and len(batches) % 50 == 0:
+            iter_dates.set_postfix(batches=len(batches))
     return batches
 
 
@@ -253,6 +261,7 @@ def make_loader(
     target_col: str = TARGET_COL,
     mask_col: str = MASK_COL,
     date_range: tuple[str, str] | None = None,
+    verbose: bool = False,
 ) -> DataLoader:
     """DataLoader yielding one per-date batch per step.
     """
@@ -263,6 +272,7 @@ def make_loader(
         target_col=target_col,
         mask_col=mask_col,
         date_range=date_range,
+        verbose=verbose,
     )
     return DataLoader(
         _BatchDataset(batches),
