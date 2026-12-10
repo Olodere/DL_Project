@@ -64,7 +64,7 @@ UNIVERSE = {
 }
 
 
-### wtf is a par que t (data storage)
+
 PARQUET_COMPRESSION = "snappy"
 PANEL_PARTITION_BY  = "year"
 

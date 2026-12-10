@@ -25,20 +25,19 @@ A research project that compares neural sequence models for **next-trading-day, 
 
 Many stock-prediction experiments formulate the task as a classification problem, such as predicting whether a stock or market index will rise or fall. This project investigates a related but different task: predicting a **continuous next-day return for multiple stocks at once**, then evaluating whether the model can correctly rank stocks within each trading day.
 
-For a trading date \(t\), each ticker receives a sequence of up to 60 days of historical features. The model returns one scalar prediction per ticker:
-
-\[
+For a trading date $t$, each ticker receives a sequence of up to 60 days of historical features. The model returns one scalar prediction per ticker:
+$$
 X_t \in \mathbb{R}^{N_t \times 60 \times 11}
 \qquad\longrightarrow\qquad
 \hat{y}_t \in \mathbb{R}^{N_t}
-\]
+$$
 
 where:
 
-- \(N_t\) is the number of selected, eligible tickers on date \(t\).
+- $N_t$ is the number of selected, eligible tickers on date $t$.
 - 60 is the historical window length.
 - 11 is the current number of model input features.
-- \(\hat{y}_{i,t}\) is the predicted log return from the close on date \(t\) to the next market trading date's close.
+- $\hat{y}_{i,t}$ is the predicted log return from the close on date $t$ to the next market trading date's close.
 
 The primary target is `ret_next_1d_log`. The project proposal originally discussed a week-ahead prediction horizon; the current implementation instead uses a **one-trading-day horizon**.
 
