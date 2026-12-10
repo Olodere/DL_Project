@@ -20,6 +20,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from transformers import (
+    PatchTSTConfig,
+    PatchTSTForPrediction,
+)
 
 
 ARCHITECTURES: dict[str, dict] = {}
@@ -43,7 +47,6 @@ def build(arch_name: str, input_dim: int, **overrides) -> nn.Module:
     spec = ARCHITECTURES[arch_name]
     kwargs = {**spec["defaults"], **overrides}
     return spec["factory"](input_dim, **kwargs)
-
 
 # ---------------------------------------------------------------------------
 # Implementations
@@ -346,6 +349,150 @@ class iTransformerForecaster(nn.Module):
         tokens = self.norm(tokens.mean(dim=1)) # (B, d_model)
         return self.head(tokens).squeeze(-1)
 
+class HFPatchTSTRegressor(nn.Module):
+    """
+    Hugging Face pretrained PatchTST adapted for
+    one-day-ahead scalar return prediction.
+
+    Input:  (B, 60, input_dim)
+    Output: (B,)
+    """
+
+    MODEL_ID = "ibm-granite/granite-timeseries-patchtst"
+
+    def __init__(
+        self,
+        input_dim: int,
+        context_length: int = 60,
+        model_id: str = MODEL_ID,
+        head_hidden: int = 64,
+        dropout: float = 0.1,
+        backbone_lr_scale: float = 0.01,
+        head_lr_scale: float = 0.5,
+    ):
+        super().__init__()
+
+        self.input_dim = input_dim
+        self.context_length = context_length
+
+        # Load the pretrained Hugging Face configuration.
+        config = PatchTSTConfig.from_pretrained(model_id)
+
+        # Verify that the checkpoint supports shared channel weights.
+        if not config.share_embedding:
+            raise ValueError(
+                "Checkpoint must use shared channel embeddings."
+            )
+
+        if config.channel_attention:
+            raise ValueError(
+                "This implementation expects channel_attention=False."
+            )
+
+        # Adapt the input configuration to this project.
+        config.num_input_channels = input_dim
+        config.context_length = context_length
+        config.do_mask_input = False
+
+        # Load pretrained weights.
+        #
+        # The original checkpoint uses context_length=512.
+        # ignore_mismatched_sizes handles the changed positional
+        # encoding size when adapting it to 60 observations.
+        pretrained = PatchTSTForPrediction.from_pretrained(
+            model_id,
+            config=config,
+            ignore_mismatched_sizes=True,
+        )
+
+        # Retain the pretrained encoder.
+        # Discard its original forecasting head.
+        self.backbone = pretrained.model
+
+        self.d_model = config.d_model
+        self.use_cls_token = config.use_cls_token
+
+        # New regression head for next-day return prediction.
+        self.head = nn.Sequential(
+            nn.LayerNorm(input_dim * self.d_model),
+            nn.Linear(input_dim * self.d_model, head_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(head_hidden, 1),
+        )
+
+        # Differential learning rates.
+        self.backbone_lr_scale = backbone_lr_scale
+        self.head_lr_scale = head_lr_scale
+
+        del pretrained
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+
+        if x.ndim != 3:
+            raise ValueError(
+                f"Expected (B,T,C), received {tuple(x.shape)}"
+            )
+
+        if x.shape[1] != self.context_length:
+            raise ValueError(
+                f"Expected {self.context_length} time steps, "
+                f"received {x.shape[1]}"
+            )
+
+        if x.shape[2] != self.input_dim:
+            raise ValueError(
+                f"Expected {self.input_dim} channels, "
+                f"received {x.shape[2]}"
+            )
+
+        # Handle any missing feature observations.
+        observed_mask = torch.isfinite(x)
+        x = torch.nan_to_num(
+            x, nan=0.0, posinf=0.0, neginf=0.0
+        )
+
+        # Match the backbone's parameter dtype.
+        backbone_dtype = next(
+            self.backbone.parameters()
+        ).dtype
+
+        x = x.to(dtype=backbone_dtype)
+
+        # Obtain pretrained representations.
+        output = self.backbone(
+            past_values=x,
+            past_observed_mask=observed_mask,
+            return_dict=True,
+        )
+
+        # Shape: (B, channels, patches, d_model)
+        hidden = output.last_hidden_state
+
+        # Use the pretrained CLS representation when available.
+        if self.use_cls_token:
+            hidden = hidden[:, :, 0, :]
+        else:
+            hidden = hidden.mean(dim=2)
+
+        # Combine the representations of all 11 features.
+        hidden = hidden.flatten(start_dim=1)
+
+        # Predict next-day return.
+        return self.head(hidden).squeeze(-1)
+
+    def optimizer_param_groups(self, base_lr: float):
+        return [
+            {
+                "params": self.backbone.parameters(),
+                "lr": base_lr * self.backbone_lr_scale,
+            },
+            {
+                "params": self.head.parameters(),
+                "lr": base_lr * self.head_lr_scale,
+            },
+        ]
+
 # ---------------------------------------------------------------------------
 # Registrations
 # ---------------------------------------------------------------------------
@@ -395,3 +542,11 @@ def build_itransformer(input_dim, seq_len=60, d_model=64, nhead=4,
                        num_layers=2, dropout=0.2):
     return iTransformerForecaster(input_dim, seq_len, d_model,
                                   nhead, num_layers, dropout)
+
+
+@register_arch("hf_patchtst")
+def build_hf_patchtst(input_dim, **kwargs):
+    return HFPatchTSTRegressor(
+        input_dim=input_dim,
+        **kwargs,
+    )

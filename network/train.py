@@ -30,8 +30,15 @@ def train_model(
 ) -> dict:
     device = torch.device(device) if isinstance(device, str) else device
     model.to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr)
-
+    if hasattr(model, "optimizer_param_groups"):
+        opt = torch.optim.Adam(
+            model.optimizer_param_groups(lr)
+        )
+    else:
+        opt = torch.optim.Adam(
+            model.parameters(),
+            lr=lr,
+        )
     history = {"train_loss": [], "val_loss": [], "val_ic": []}
     best_val = float("inf")
     best_state: dict | None = None
