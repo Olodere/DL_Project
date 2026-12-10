@@ -19,6 +19,7 @@ A research project that compares neural sequence models for **next-trading-day, 
 - [Current Status and Limitations](#current-status-and-limitations)
 - [Ethical Considerations](#ethical-considerations)
 - [Related Work](#related-work)
+- [Acknowledgements/AI Use](#acknowledgementsai-use)
 
 ## Problem Statement
 
@@ -292,14 +293,13 @@ The project proposal identified research on stock-market prediction, machine-lea
 
 These works motivate the model families but do not establish that the architectures will transfer successfully to cross-sectional equity-return prediction. That is what the experiments in this repository investigate.
 
-## Acknowledgements
+## Acknowledgements/AI Use
 
 - [Yahoo Finance](https://finance.yahoo.com/) and the [`yfinance`](https://pypi.org/project/yfinance/) project for the market-data access interface.
 - [NASDAQ Trader](https://www.nasdaqtrader.com/) for symbol-listing information.
 - [Hugging Face](https://huggingface.co/) for pretrained model and dataset distribution.
 - The authors and maintainers of the research architectures and libraries cited above.
 
-## AI use:
 ### Local Models
 `frob/kat-coder-v2.5-dev` and `qwen2.5-coder:3b` (code monkeys)
 
